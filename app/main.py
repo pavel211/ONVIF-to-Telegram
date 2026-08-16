@@ -1062,7 +1062,7 @@ def onvif_monitor():
                     )
 
                     if not notifications:
-
+                        time.sleep(0.5)
                         continue
 
                     if not isinstance(
