@@ -1,0 +1,59 @@
+# ==================================================
+# Camera
+# ==================================================
+
+CAMERA_HOST=10.124.180.25
+CAMERA_USER=admin
+CAMERA_PASSWORD=xxxxxxxx
+
+CAMERA_RTSP_PORT=554
+CAMERA_RTSP_PATH=/0
+
+# Проверь фактический ONVIF-порт камеры.
+CAMERA_ONVIF_PORT=80
+
+
+# ==================================================
+# Telegram
+# ==================================================
+
+TELEGRAM_BOT_TOKEN=123456789:XXXXXXXXXXXXXXXXXXXXXXXX
+TELEGRAM_CHAT_ID=-1001234567890
+
+# Пусто, если прокси не нужен
+TELEGRAM_PROXY=
+
+# Например:
+# TELEGRAM_PROXY=http://192.168.1.10:3128
+#
+# или:
+# TELEGRAM_PROXY=socks5://192.168.1.10:1080
+
+
+# ==================================================
+# Application
+# ==================================================
+
+TZ=Europe/Berlin
+
+VIDEO_DIR=/video
+
+# Удалять файлы записи старше
+VIDEO_RETENTION_DAYS=14
+
+# Сколько секунд записывать после последнего
+# события движения
+POST_MOTION_SECONDS=10
+
+# Максимальная длина одного видео
+MAX_VIDEO_SECONDS=300
+
+# Таймаут ONVIF PullMessages
+ONVIF_PULL_TIMEOUT=10
+
+# Количество попыток отправки в Telegram
+TELEGRAM_RETRIES=3
+
+# Пауза между попытками
+TELEGRAM_RETRY_DELAY=10
+

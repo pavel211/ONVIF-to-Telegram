@@ -1,0 +1,28 @@
+services:
+
+  camera-monitor:
+
+    build: .
+
+    container_name: camera-monitor
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"
+
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    volumes:
+      - ./video:/video
+
+    environment:
+      TZ: ${TZ}
+
+    stdin_open: true
+    tty: true
+

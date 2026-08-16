@@ -1,0 +1,4 @@
+.env
+video/
+__pycache__/
+*.pyc
