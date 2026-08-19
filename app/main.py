@@ -13,6 +13,8 @@ from urllib.parse import quote
 import requests
 from onvif import ONVIFCamera
 
+from telegram_queue import TelegramQueue
+from video_retention import VideoRetention
 
 # ============================================================
 # CONFIG
@@ -93,6 +95,20 @@ VIDEO_RETENTION_DAYS = int(
     )
 )
 
+VIDEO_RETENTION_SIZE_GB = float(
+    os.getenv(
+        "VIDEO_RETENTION_SIZE_GB",
+        "1"
+    )
+)
+
+VIDEO_RETENTION_INTERVAL = int(
+    os.getenv(
+        "VIDEO_RETENTION_INTERVAL",
+        "3600"
+    )
+)
+
 # FFmpeg settings
 VIDEO_FPS = int(
     os.getenv(
@@ -128,6 +144,27 @@ ONVIF_RECONNECT_DELAY = int(
 )
 
 
+# TELEGRAM QUEUE settings
+
+TELEGRAM_QUEUE_DIR = os.getenv(
+    "TELEGRAM_QUEUE_DIR",
+    "/video-queue"
+)
+
+TELEGRAM_RETRY_INTERVAL = int(
+    os.getenv(
+        "TELEGRAM_RETRY_INTERVAL",
+        "60"
+    )
+)
+
+TELEGRAM_QUEUE_INTERVAL = int(
+    os.getenv(
+        "TELEGRAM_QUEUE_INTERVAL",
+        "5"
+    )
+)
+
 # ============================================================
 # LOGGING
 # ============================================================
@@ -158,6 +195,24 @@ current_video = None
 
 recording_thread = None
 
+# ============================================================
+
+telegram_queue = TelegramQueue(
+    queue_dir=TELEGRAM_QUEUE_DIR,
+    bot_token=TELEGRAM_BOT_TOKEN,
+    chat_id=TELEGRAM_CHAT_ID,
+    proxy=TELEGRAM_PROXY,
+    retry_interval=TELEGRAM_RETRY_INTERVAL,
+    check_interval=TELEGRAM_QUEUE_INTERVAL
+)
+
+video_retention = VideoRetention(
+    video_dir=VIDEO_DIR,
+    queue_dir=TELEGRAM_QUEUE_DIR,
+    retention_days=VIDEO_RETENTION_DAYS,
+    max_size_gb=VIDEO_RETENTION_SIZE_GB,
+    check_interval=VIDEO_RETENTION_INTERVAL
+)
 
 # ============================================================
 # RTSP
@@ -180,117 +235,6 @@ def build_rtsp_url():
         f"@{CAMERA_HOST}:{CAMERA_RTSP_PORT}"
         f"{CAMERA_RTSP_PATH}"
     )
-
-
-# ============================================================
-# TELEGRAM
-# ============================================================
-
-def telegram_session():
-
-    session = requests.Session()
-
-    if TELEGRAM_PROXY:
-
-        session.proxies.update({
-            "http": TELEGRAM_PROXY,
-            "https": TELEGRAM_PROXY
-        })
-
-    return session
-
-
-def telegram_send_video(filename):
-
-    if not TELEGRAM_BOT_TOKEN:
-        log.error(
-            "TELEGRAM_BOT_TOKEN is not configured"
-        )
-        return False
-
-    if not TELEGRAM_CHAT_ID:
-        log.error(
-            "TELEGRAM_CHAT_ID is not configured"
-        )
-        return False
-
-    url = (
-        "https://api.telegram.org/bot"
-        f"{TELEGRAM_BOT_TOKEN}/sendVideo"
-    )
-
-    try:
-
-        log.info(
-            "Sending video to Telegram: %s",
-            filename
-        )
-
-        file_size = os.path.getsize(
-            filename
-        )
-
-        log.info(
-            "Video size: %.2f MB",
-            file_size / 1024 / 1024
-        )
-
-        with open(
-            filename,
-            "rb"
-        ) as video_file:
-
-            response = telegram_session().post(
-                url,
-                data={
-                    "chat_id": TELEGRAM_CHAT_ID,
-                    "supports_streaming": "true"
-                },
-                files={
-                    "video": (
-                        os.path.basename(filename),
-                        video_file,
-                        "video/mp4"
-                    )
-                },
-                timeout=300
-            )
-
-        if response.ok:
-
-            result = response.json()
-
-            if result.get("ok"):
-
-                log.info(
-                    "Telegram: video sent successfully"
-                )
-
-                return True
-
-            log.error(
-                "Telegram API error: %s",
-                result
-            )
-
-            return False
-
-        log.error(
-            "Telegram HTTP error: %s %s",
-            response.status_code,
-            response.text
-        )
-
-        return False
-
-    except Exception as exc:
-
-        log.error(
-            "Telegram send error: %s",
-            exc
-        )
-
-        return False
 
 
 # ============================================================
@@ -537,50 +481,8 @@ def monitor_ffmpeg(
         size / 1024 / 1024
     )
 
-    # Send asynchronously so ONVIF monitoring
-    # does not stop while Telegram is uploading.
-    thread = threading.Thread(
-        target=send_and_cleanup,
-        args=(filename,),
-        daemon=True
-    )
-
-    thread.start()
-
-
-def send_and_cleanup(filename):
-
-    success = telegram_send_video(
-        filename
-    )
-
-    if success:
-
-        try:
-
-            os.remove(
-                filename
-            )
-
-            log.info(
-                "Temporary video removed: %s",
-                filename
-            )
-
-        except Exception as exc:
-
-            log.warning(
-                "Cannot remove video %s: %s",
-                filename,
-                exc
-            )
-
-    else:
-
-        log.error(
-            "Video was not sent to Telegram: %s",
-            filename
-        )
+    # Send to TG
+    telegram_queue.add(filename)
 
 
 def stop_recording():
@@ -1159,6 +1061,10 @@ def shutdown(
 
     stop_recording()
 
+    telegram_queue.stop()
+
+    video_retention.stop()
+
 
 # ============================================================
 # VALIDATION
@@ -1418,11 +1324,6 @@ def main():
     )
 
 
-    log.info(
-        "Video retention: %d days",
-        VIDEO_RETENTION_DAYS
-    )
-
     cleanup_thread = threading.Thread(
         target=cleanup_worker,
         daemon=True
@@ -1454,6 +1355,18 @@ def main():
     )
 
     watchdog.start()
+
+    # --------------------------------------------------------
+    # Telegram queue start
+    # --------------------------------------------------------
+
+    telegram_queue.start()
+
+    # --------------------------------------------------------
+    # Video retention start
+    # --------------------------------------------------------
+
+    video_retention.start()
 
     # --------------------------------------------------------
     # ONVIF

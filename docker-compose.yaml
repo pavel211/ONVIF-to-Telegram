@@ -19,6 +19,7 @@ services:
 
     volumes:
       - ./video:/video
+      - ./video-queue:/video-queue
 
     environment:
       TZ: ${TZ}

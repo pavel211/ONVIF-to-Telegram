@@ -2,7 +2,7 @@
 # Camera
 # ==================================================
 
-CAMERA_HOST=10.124.180.25
+CAMERA_HOST=10.10.10.10
 CAMERA_USER=admin
 CAMERA_PASSWORD=xxxxxxxx
 
@@ -20,6 +20,9 @@ CAMERA_ONVIF_PORT=80
 TELEGRAM_BOT_TOKEN=123456789:XXXXXXXXXXXXXXXXXXXXXXXX
 TELEGRAM_CHAT_ID=-1001234567890
 
+TELEGRAM_RETRY_INTERVAL=60
+TELEGRAM_QUEUE_INTERVAL=5
+
 # Пусто, если прокси не нужен
 TELEGRAM_PROXY=
 
@@ -29,17 +32,27 @@ TELEGRAM_PROXY=
 # или:
 # TELEGRAM_PROXY=socks5://192.168.1.10:1080
 
+# ==================================================
+# Delete old files
+# ==================================================
+
+# Удалять файлы записи старше
+VIDEO_RETENTION_DAYS=14
+
+# Максимальный размер архива
+VIDEO_RETENTION_SIZE_GB=1
+
+# Удалять раз в, секунд
+VIDEO_RETENTION_INTERVAL=3600
 
 # ==================================================
 # Application
 # ==================================================
 
-TZ=Europe/Berlin
+TZ=Europe/Moscow
 
 VIDEO_DIR=/video
-
-# Удалять файлы записи старше
-VIDEO_RETENTION_DAYS=14
+TELEGRAM_QUEUE_DIR=/video-queue
 
 # Сколько секунд записывать после последнего
 # события движения

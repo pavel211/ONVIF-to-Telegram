@@ -1,0 +1,4 @@
+video/
+video-queue/
+__pycache__/
+*.pyc
