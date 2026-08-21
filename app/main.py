@@ -15,6 +15,7 @@ from onvif import ONVIFCamera
 
 from telegram_queue import TelegramQueue
 from video_retention import VideoRetention
+from video_web import VideoWebServer
 
 # ============================================================
 # CONFIG
@@ -212,6 +213,12 @@ video_retention = VideoRetention(
     retention_days=VIDEO_RETENTION_DAYS,
     max_size_gb=VIDEO_RETENTION_SIZE_GB,
     check_interval=VIDEO_RETENTION_INTERVAL
+)
+
+video_web = VideoWebServer(
+    video_dir=VIDEO_DIR,
+    host="0.0.0.0",
+    port=8080
 )
 
 # ============================================================
@@ -1065,6 +1072,8 @@ def shutdown(
 
     video_retention.stop()
 
+    video_web.stop()
+
 
 # ============================================================
 # VALIDATION
@@ -1357,16 +1366,15 @@ def main():
     watchdog.start()
 
     # --------------------------------------------------------
-    # Telegram queue start
+    # Start services
     # --------------------------------------------------------
 
     telegram_queue.start()
 
-    # --------------------------------------------------------
-    # Video retention start
-    # --------------------------------------------------------
-
     video_retention.start()
+
+    video_web.start()
+
 
     # --------------------------------------------------------
     # ONVIF
