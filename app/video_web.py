@@ -2,6 +2,8 @@ import os
 import mimetypes
 import logging
 import threading
+import subprocess
+import tempfile
 from datetime import datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, unquote, quote
@@ -16,28 +18,325 @@ class VideoWebServer:
         self,
         video_dir,
         host="0.0.0.0",
-        port=8080
+        port=8080,
+        camera_host=None,
+        camera_rtsp_port=554,
+        camera_rtsp_path="/0",
+        camera_user="",
+        camera_password="",
+        snapshot_timeout=10
     ):
         self.video_dir = os.path.abspath(video_dir)
+
         self.host = host
         self.port = int(port)
+
+        # --------------------------------------------------------
+        # Camera / snapshot
+        # --------------------------------------------------------
+
+        self.camera_host = camera_host
+        self.camera_rtsp_port = int(camera_rtsp_port)
+        self.camera_rtsp_path = camera_rtsp_path
+        self.camera_user = camera_user
+        self.camera_password = camera_password
+
+        self.snapshot_timeout = int(
+            snapshot_timeout
+        )
+
+        self.snapshot_lock = threading.Lock()
 
         self.server = None
         self.thread = None
 
-        os.makedirs(self.video_dir, exist_ok=True)
+        os.makedirs(
+            self.video_dir,
+            exist_ok=True
+        )
 
-        logger.info("Video web server initialized")
-        logger.info("Video directory: %s", self.video_dir)
-        logger.info("Web server: %s:%s", self.host, self.port)
+        logger.info(
+            "Video web server initialized"
+        )
+
+        logger.info(
+            "Video directory: %s",
+            self.video_dir
+        )
+
+        logger.info(
+            "Web server: %s:%s",
+            self.host,
+            self.port
+        )
+
+        if self.camera_host:
+
+            logger.info(
+                "Snapshot camera: %s:%d",
+                self.camera_host,
+                self.camera_rtsp_port
+            )
+
+            logger.info(
+                "Snapshot RTSP path: %s",
+                self.camera_rtsp_path
+            )
+
+            logger.info(
+                "Snapshot timeout: %d sec",
+                self.snapshot_timeout
+            )
+
+    # ============================================================
+    # RTSP URL
+    # ============================================================
+
+    def build_rtsp_url(self):
+
+        from urllib.parse import quote
+
+        user = quote(
+            self.camera_user,
+            safe=""
+        )
+
+        password = quote(
+            self.camera_password,
+            safe=""
+        )
+
+        return (
+            f"rtsp://{user}:{password}"
+            f"@{self.camera_host}:{self.camera_rtsp_port}"
+            f"{self.camera_rtsp_path}"
+        )
+
+    # ============================================================
+    # SNAPSHOT
+    # ============================================================
+
+    def create_snapshot(self):
+
+        if not self.camera_host:
+
+            logger.error(
+                "Cannot create snapshot: camera_host is not configured"
+            )
+
+            return None
+
+        rtsp_url = self.build_rtsp_url()
+
+        fd = None
+        snapshot_path = None
+
+        try:
+
+            # ----------------------------------------------------
+            # Temporary JPEG
+            # ----------------------------------------------------
+
+            fd, snapshot_path = tempfile.mkstemp(
+                prefix="camera_snapshot_",
+                suffix=".jpg"
+            )
+
+            os.close(fd)
+
+            fd = None
+
+            # ----------------------------------------------------
+            # FFmpeg
+            #
+            # Берем один кадр из RTSP.
+            # Аналогично предыдущей логике:
+            # RTSP over TCP.
+            # ----------------------------------------------------
+
+            command = [
+                "ffmpeg",
+
+                "-hide_banner",
+                "-loglevel", "error",
+
+                "-rtsp_transport", "tcp",
+
+                "-i",
+                rtsp_url,
+
+                # Только видео
+                "-map", "0:v:0",
+
+                # Один кадр
+                "-frames:v", "1",
+
+                # JPEG
+                "-q:v", "2",
+
+                # Не ждать бесконечно
+                "-timeout",
+                str(self.snapshot_timeout * 1000000),
+
+                "-y",
+
+                snapshot_path
+            ]
+
+            logger.info(
+                "Creating camera snapshot"
+            )
+
+            logger.debug(
+                "Snapshot ffmpeg command: %s",
+                " ".join(command)
+            )
+
+            try:
+
+                process = subprocess.run(
+                    command,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=self.snapshot_timeout
+                )
+
+            except subprocess.TimeoutExpired:
+
+                logger.warning(
+                    "Snapshot ffmpeg timeout after %d seconds",
+                    self.snapshot_timeout
+                )
+
+                return None
+
+            except Exception as exc:
+
+                logger.error(
+                    "Cannot start snapshot ffmpeg: %s",
+                    exc
+                )
+
+                return None
+
+            if process.returncode != 0:
+
+                error_text = (
+                    process.stderr.strip()
+                    if process.stderr
+                    else ""
+                )
+
+                logger.error(
+                    "Snapshot ffmpeg failed, "
+                    "exit code=%s: %s",
+                    process.returncode,
+                    error_text
+                )
+
+                return None
+
+            # ----------------------------------------------------
+            # Check JPEG
+            # ----------------------------------------------------
+
+            if not os.path.isfile(snapshot_path):
+
+                logger.error(
+                    "Snapshot file was not created"
+                )
+
+                return None
+
+            try:
+
+                size = os.path.getsize(
+                    snapshot_path
+                )
+
+            except OSError:
+
+                size = 0
+
+            if size < 100:
+
+                logger.error(
+                    "Snapshot file is too small: %d bytes",
+                    size
+                )
+
+                return None
+
+            logger.info(
+                "Camera snapshot created: %.1f KB",
+                size / 1024
+            )
+
+            # ----------------------------------------------------
+            # Read image into memory.
+            #
+            # После этого временный файл можно удалить.
+            # ----------------------------------------------------
+
+            with open(
+                snapshot_path,
+                "rb"
+            ) as f:
+
+                data = f.read()
+
+            return data
+
+        except Exception as exc:
+
+            logger.error(
+                "Snapshot error: %s",
+                exc
+            )
+
+            return None
+
+        finally:
+
+            if fd is not None:
+
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+
+            if snapshot_path:
+
+                try:
+
+                    if os.path.exists(
+                        snapshot_path
+                    ):
+
+                        os.remove(
+                            snapshot_path
+                        )
+
+                except Exception as exc:
+
+                    logger.debug(
+                        "Cannot remove temporary snapshot: %s",
+                        exc
+                    )
 
     # ============================================================
     # START
     # ============================================================
 
     def start(self):
+
         if self.server is not None:
-            logger.warning("Video web server already running")
+
+            logger.warning(
+                "Video web server already running"
+            )
+
             return
 
         video_dir = self.video_dir
@@ -50,7 +349,12 @@ class VideoWebServer:
             # Logging
             # ----------------------------------------------------
 
-            def log_message(self, format, *args):
+            def log_message(
+                self,
+                format,
+                *args
+            ):
+
                 logger.info(
                     "HTTP %s - %s",
                     self.address_string(),
@@ -61,26 +365,43 @@ class VideoWebServer:
             # Security
             # ----------------------------------------------------
 
-            def safe_path(self, filename):
+            def safe_path(
+                self,
+                filename
+            ):
                 """
                 Проверяет, что файл находится внутри video_dir.
                 """
 
-                filename = unquote(filename)
+                filename = unquote(
+                    filename
+                )
 
                 # Убираем начальный /
-                filename = filename.lstrip("/")
+                filename = filename.lstrip(
+                    "/"
+                )
 
                 path = os.path.abspath(
-                    os.path.join(video_dir, filename)
+                    os.path.join(
+                        video_dir,
+                        filename
+                    )
                 )
 
                 try:
+
                     if os.path.commonpath(
-                        [path, video_dir]
+                        [
+                            path,
+                            video_dir
+                        ]
                     ) != video_dir:
+
                         return None
+
                 except ValueError:
+
                     return None
 
                 return path
@@ -91,77 +412,157 @@ class VideoWebServer:
 
             def do_GET(self):
 
-                parsed = urlparse(self.path)
+                parsed = urlparse(
+                    self.path
+                )
 
                 path = parsed.path
 
+                # ------------------------------------------------
                 # Главная страница
-                if path == "/" or path == "/index.html":
+                # ------------------------------------------------
+
+                if (
+                    path == "/"
+                    or path == "/index.html"
+                ):
+
                     self.send_index()
+
                     return
 
+                # ------------------------------------------------
+                # Snapshot
+                # ------------------------------------------------
+
+                if path == "/snapshot":
+
+                    self.send_snapshot()
+
+                    return
+
+                # ------------------------------------------------
                 # Страница просмотра
-                if path.startswith("/watch/"):
-                    filename = path[len("/watch/"):]
+                # ------------------------------------------------
+
+                if path.startswith(
+                    "/watch/"
+                ):
+
+                    filename = path[
+                        len("/watch/"):
+                    ]
 
                     if not filename:
-                        self.send_error(404)
+
+                        self.send_error(
+                            404
+                        )
+
                         return
 
-                    self.send_watch_page(filename)
+                    self.send_watch_page(
+                        filename
+                    )
+
                     return
 
+                # ------------------------------------------------
                 # Скачивание
-                if path.startswith("/download/"):
-                    filename = path[len("/download/"):]
+                # ------------------------------------------------
+
+                if path.startswith(
+                    "/download/"
+                ):
+
+                    filename = path[
+                        len("/download/"):
+                    ]
 
                     if not filename:
-                        self.send_error(404)
+
+                        self.send_error(
+                            404
+                        )
+
                         return
 
                     self.send_video(
                         filename,
                         download=True
                     )
+
                     return
 
+                # ------------------------------------------------
                 # Само видео
-                if path.startswith("/video/"):
-                    filename = path[len("/video/"):]
+                # ------------------------------------------------
+
+                if path.startswith(
+                    "/video/"
+                ):
+
+                    filename = path[
+                        len("/video/"):
+                    ]
 
                     if not filename:
-                        self.send_error(404)
+
+                        self.send_error(
+                            404
+                        )
+
                         return
 
                     self.send_video(
                         filename,
                         download=False
                     )
+
                     return
 
+                # ------------------------------------------------
                 # CSS
+                # ------------------------------------------------
+
                 if path == "/style.css":
+
                     self.send_css()
+
                     return
 
-                self.send_error(404)
+                self.send_error(
+                    404
+                )
 
             # ----------------------------------------------------
             # HEAD
             # ----------------------------------------------------
 
-            def do_HEAD(self):
+            def do_HEAD(
+                self
+            ):
 
-                parsed = urlparse(self.path)
+                parsed = urlparse(
+                    self.path
+                )
 
                 path = parsed.path
 
-                if path.startswith("/video/"):
+                if path.startswith(
+                    "/video/"
+                ):
 
-                    filename = path[len("/video/"):]
+                    filename = path[
+                        len("/video/"):
+                    ]
 
                     if not filename:
-                        self.send_error(404)
+
+                        self.send_error(
+                            404
+                        )
+
                         return
 
                     self.send_video(
@@ -169,23 +570,137 @@ class VideoWebServer:
                         download=False,
                         head_only=True
                     )
+
                     return
 
-                self.send_error(404)
+                self.send_error(
+                    404
+                )
+
+            # ----------------------------------------------------
+            # SNAPSHOT HTTP
+            # ----------------------------------------------------
+
+            def send_snapshot(
+                self
+            ):
+
+                # ------------------------------------------------
+                # Не допускаем одновременный запуск нескольких
+                # ffmpeg при нескольких нажатиях.
+                # ------------------------------------------------
+
+                acquired = parent.snapshot_lock.acquire(
+                    timeout=parent.snapshot_timeout + 1
+                )
+
+                if not acquired:
+
+                    logger.warning(
+                        "Snapshot request rejected: "
+                        "another snapshot is running"
+                    )
+
+                    self.send_error(
+                        503,
+                        "Snapshot is busy"
+                    )
+
+                    return
+
+                try:
+
+                    data = (
+                        parent.create_snapshot()
+                    )
+
+                finally:
+
+                    parent.snapshot_lock.release()
+
+                if not data:
+
+                    self.send_error(
+                        503,
+                        "Cannot get camera snapshot"
+                    )
+
+                    return
+
+                try:
+
+                    self.send_response(
+                        200
+                    )
+
+                    self.send_header(
+                        "Content-Type",
+                        "image/jpeg"
+                    )
+
+                    self.send_header(
+                        "Content-Length",
+                        str(len(data))
+                    )
+
+                    self.send_header(
+                        "Cache-Control",
+                        "no-cache, no-store, "
+                        "must-revalidate"
+                    )
+
+                    self.send_header(
+                        "Pragma",
+                        "no-cache"
+                    )
+
+                    self.send_header(
+                        "Expires",
+                        "0"
+                    )
+
+                    self.end_headers()
+
+                    self.wfile.write(
+                        data
+                    )
+
+                except (
+                    BrokenPipeError,
+                    ConnectionResetError
+                ):
+
+                    logger.debug(
+                        "Snapshot client disconnected"
+                    )
+
+                except Exception as exc:
+
+                    logger.error(
+                        "Error sending snapshot: %s",
+                        exc
+                    )
 
             # ----------------------------------------------------
             # INDEX
             # ----------------------------------------------------
 
-            def send_index(self):
+            def send_index(
+                self
+            ):
 
                 videos = []
 
                 try:
 
-                    for filename in os.listdir(video_dir):
+                    for filename in os.listdir(
+                        video_dir
+                    ):
 
-                        if not filename.lower().endswith(".mp4"):
+                        if not filename.lower().endswith(
+                            ".mp4"
+                        ):
+
                             continue
 
                         full_path = os.path.join(
@@ -193,12 +708,17 @@ class VideoWebServer:
                             filename
                         )
 
-                        if not os.path.isfile(full_path):
+                        if not os.path.isfile(
+                            full_path
+                        ):
+
                             continue
 
                         try:
 
-                            stat = os.stat(full_path)
+                            stat = os.stat(
+                                full_path
+                            )
 
                             videos.append({
                                 "filename": filename,
@@ -207,6 +727,7 @@ class VideoWebServer:
                             })
 
                         except OSError:
+
                             continue
 
                 except OSError as e:
@@ -224,11 +745,17 @@ class VideoWebServer:
                     reverse=True
                 )
 
-                html = self.render_index(videos)
+                html = self.render_index(
+                    videos
+                )
 
-                data = html.encode("utf-8")
+                data = html.encode(
+                    "utf-8"
+                )
 
-                self.send_response(200)
+                self.send_response(
+                    200
+                )
 
                 self.send_header(
                     "Content-Type",
@@ -247,22 +774,39 @@ class VideoWebServer:
 
                 self.end_headers()
 
-                self.wfile.write(data)
+                self.wfile.write(
+                    data
+                )
 
             # ----------------------------------------------------
             # WATCH PAGE
             # ----------------------------------------------------
 
-            def send_watch_page(self, filename):
+            def send_watch_page(
+                self,
+                filename
+            ):
 
-                path = self.safe_path(filename)
+                path = self.safe_path(
+                    filename
+                )
 
                 if path is None:
-                    self.send_error(403)
+
+                    self.send_error(
+                        403
+                    )
+
                     return
 
-                if not os.path.isfile(path):
-                    self.send_error(404)
+                if not os.path.isfile(
+                    path
+                ):
+
+                    self.send_error(
+                        404
+                    )
+
                     return
 
                 filename_encoded = quote(
@@ -270,9 +814,13 @@ class VideoWebServer:
                     safe=""
                 )
 
-                size = os.path.getsize(path)
+                size = os.path.getsize(
+                    path
+                )
 
-                mtime = os.path.getmtime(path)
+                mtime = os.path.getmtime(
+                    path
+                )
 
                 date_text = datetime.fromtimestamp(
                     mtime
@@ -350,9 +898,13 @@ class VideoWebServer:
 </html>
 """
 
-                data = html.encode("utf-8")
+                data = html.encode(
+                    "utf-8"
+                )
 
-                self.send_response(200)
+                self.send_response(
+                    200
+                )
 
                 self.send_header(
                     "Content-Type",
@@ -366,7 +918,9 @@ class VideoWebServer:
 
                 self.end_headers()
 
-                self.wfile.write(data)
+                self.wfile.write(
+                    data
+                )
 
             # ----------------------------------------------------
             # VIDEO
@@ -379,27 +933,46 @@ class VideoWebServer:
                 head_only=False
             ):
 
-                path = self.safe_path(filename)
+                path = self.safe_path(
+                    filename
+                )
 
                 if path is None:
-                    self.send_error(403)
+
+                    self.send_error(
+                        403
+                    )
+
                     return
 
-                if not os.path.isfile(path):
-                    self.send_error(404)
+                if not os.path.isfile(
+                    path
+                ):
+
+                    self.send_error(
+                        404
+                    )
+
                     return
 
                 try:
 
-                    file_size = os.path.getsize(path)
+                    file_size = os.path.getsize(
+                        path
+                    )
 
                 except OSError:
 
-                    self.send_error(404)
+                    self.send_error(
+                        404
+                    )
+
                     return
 
                 content_type = (
-                    mimetypes.guess_type(path)[0]
+                    mimetypes.guess_type(
+                        path
+                    )[0]
                     or "video/mp4"
                 )
 
@@ -407,9 +980,12 @@ class VideoWebServer:
                 # Range
                 # ------------------------------------------------
 
-                range_header = self.headers.get("Range")
+                range_header = self.headers.get(
+                    "Range"
+                )
 
                 start = 0
+
                 end = file_size - 1
 
                 partial = False
@@ -421,6 +997,7 @@ class VideoWebServer:
                         if not range_header.startswith(
                             "bytes="
                         ):
+
                             raise ValueError
 
                         range_value = (
@@ -430,36 +1007,56 @@ class VideoWebServer:
                         )
 
                         if "-" not in range_value:
+
                             raise ValueError
 
                         start_text, end_text = (
-                            range_value.split("-", 1)
+                            range_value.split(
+                                "-",
+                                1
+                            )
                         )
 
                         if start_text:
 
-                            start = int(start_text)
+                            start = int(
+                                start_text
+                            )
 
                             if end_text:
-                                end = int(end_text)
+
+                                end = int(
+                                    end_text
+                                )
 
                             else:
-                                end = file_size - 1
+
+                                end = (
+                                    file_size - 1
+                                )
 
                         else:
 
                             # bytes=-500
-                            length = int(end_text)
+                            length = int(
+                                end_text
+                            )
 
                             if length <= 0:
+
                                 raise ValueError
 
                             if length > file_size:
+
                                 length = file_size
 
-                            start = file_size - length
+                            start = (
+                                file_size - length
+                            )
 
-                            end = file_size - 1
+                            end = (
+                                file_size - 1
+                            )
 
                         if (
                             start < 0
@@ -467,13 +1064,19 @@ class VideoWebServer:
                             or end < start
                             or end >= file_size
                         ):
+
                             raise ValueError
 
                         partial = True
 
-                    except (ValueError, TypeError):
+                    except (
+                        ValueError,
+                        TypeError
+                    ):
 
-                        self.send_response(416)
+                        self.send_response(
+                            416
+                        )
 
                         self.send_header(
                             "Content-Range",
@@ -494,7 +1097,9 @@ class VideoWebServer:
 
                 if partial:
 
-                    self.send_response(206)
+                    self.send_response(
+                        206
+                    )
 
                     self.send_header(
                         "Content-Range",
@@ -503,7 +1108,9 @@ class VideoWebServer:
 
                 else:
 
-                    self.send_response(200)
+                    self.send_response(
+                        200
+                    )
 
                 self.send_header(
                     "Content-Type",
@@ -525,7 +1132,10 @@ class VideoWebServer:
                     self.send_header(
                         "Content-Disposition",
                         "attachment; filename=\""
-                        + filename.replace('"', "")
+                        + filename.replace(
+                            '"',
+                            ""
+                        )
                         + "\""
                     )
 
@@ -539,6 +1149,7 @@ class VideoWebServer:
                 self.end_headers()
 
                 if head_only:
+
                     return
 
                 # ------------------------------------------------
@@ -547,13 +1158,22 @@ class VideoWebServer:
 
                 try:
 
-                    with open(path, "rb") as f:
+                    with open(
+                        path,
+                        "rb"
+                    ) as f:
 
-                        f.seek(start)
+                        f.seek(
+                            start
+                        )
 
-                        remaining = content_length
+                        remaining = (
+                            content_length
+                        )
 
-                        buffer_size = 1024 * 1024
+                        buffer_size = (
+                            1024 * 1024
+                        )
 
                         while remaining > 0:
 
@@ -567,11 +1187,16 @@ class VideoWebServer:
                             )
 
                             if not data:
+
                                 break
 
-                            self.wfile.write(data)
+                            self.wfile.write(
+                                data
+                            )
 
-                            remaining -= len(data)
+                            remaining -= len(
+                                data
+                            )
 
                 except (
                     BrokenPipeError,
@@ -593,7 +1218,9 @@ class VideoWebServer:
             # CSS
             # ----------------------------------------------------
 
-            def send_css(self):
+            def send_css(
+                self
+            ):
 
                 css = r"""
 * {
@@ -698,10 +1325,84 @@ h1 {
     border-radius: 4px;
 
     font-size: 15px;
+
+    border: 0;
+
+    cursor: pointer;
 }
 
 .button:hover {
     background: #555555;
+}
+
+.snapshot-card {
+    margin-bottom: 20px;
+}
+
+.snapshot-header {
+    display: flex;
+
+    align-items: center;
+
+    justify-content: space-between;
+
+    gap: 15px;
+
+    margin-bottom: 15px;
+}
+
+.snapshot-title {
+    font-size: 22px;
+
+    font-weight: bold;
+}
+
+.snapshot-image-container {
+    width: 100%;
+
+    background: #000000;
+
+    border-radius: 4px;
+
+    overflow: hidden;
+
+    text-align: center;
+}
+
+.snapshot-image {
+    display: block;
+
+    width: 100%;
+
+    height: auto;
+
+    max-height: 70vh;
+
+    object-fit: contain;
+
+    background: #000000;
+}
+
+.snapshot-placeholder {
+    min-height: 250px;
+
+    display: flex;
+
+    align-items: center;
+
+    justify-content: center;
+
+    color: #777777;
+
+    font-size: 16px;
+}
+
+.snapshot-status {
+    margin-top: 10px;
+
+    color: #888888;
+
+    font-size: 13px;
 }
 
 .video-list {
@@ -826,6 +1527,18 @@ h1 {
         padding: 10px;
     }
 
+    .snapshot-header {
+        flex-direction: column;
+
+        align-items: stretch;
+    }
+
+    .snapshot-header .button {
+        width: 100%;
+
+        text-align: center;
+    }
+
     .video-row {
         flex-direction: column;
 
@@ -848,9 +1561,13 @@ h1 {
 }
 """
 
-                data = css.encode("utf-8")
+                data = css.encode(
+                    "utf-8"
+                )
 
-                self.send_response(200)
+                self.send_response(
+                    200
+                )
 
                 self.send_header(
                     "Content-Type",
@@ -864,13 +1581,18 @@ h1 {
 
                 self.end_headers()
 
-                self.wfile.write(data)
+                self.wfile.write(
+                    data
+                )
 
             # ----------------------------------------------------
             # HTML INDEX
             # ----------------------------------------------------
 
-            def render_index(self, videos):
+            def render_index(
+                self,
+                videos
+            ):
 
                 total_size = sum(
                     video["size"]
@@ -881,7 +1603,9 @@ h1 {
 
                 for video in videos:
 
-                    filename = video["filename"]
+                    filename = (
+                        video["filename"]
+                    )
 
                     encoded = quote(
                         filename,
@@ -950,6 +1674,154 @@ h1 {
 </div>
 """
 
+                # ------------------------------------------------
+                # Snapshot block
+                # ------------------------------------------------
+
+                if parent.camera_host:
+
+                    snapshot_block = """
+<div class="card snapshot-card">
+
+    <div class="snapshot-header">
+
+        <div class="snapshot-title">
+            Камера
+        </div>
+
+        <button
+            class="button"
+            type="button"
+            onclick="updateSnapshot()"
+            id="snapshot-button">
+            Обновить кадр
+        </button>
+
+    </div>
+
+    <div class="snapshot-image-container">
+
+        <div
+            class="snapshot-placeholder"
+            id="snapshot-placeholder">
+            Нажмите «Обновить кадр»
+        </div>
+
+        <img
+            id="snapshot-image"
+            class="snapshot-image"
+            src=""
+            alt="Кадр с камеры"
+            style="display: none;">
+
+    </div>
+
+    <div
+        class="snapshot-status"
+        id="snapshot-status">
+    </div>
+
+</div>
+
+<script>
+
+function updateSnapshot() {
+
+    const button =
+        document.getElementById(
+            "snapshot-button"
+        );
+
+    const image =
+        document.getElementById(
+            "snapshot-image"
+        );
+
+    const placeholder =
+        document.getElementById(
+            "snapshot-placeholder"
+        );
+
+    const status =
+        document.getElementById(
+            "snapshot-status"
+        );
+
+    button.disabled = true;
+
+    button.textContent =
+        "Получение кадра...";
+
+    status.textContent =
+        "";
+
+    placeholder.style.display =
+        "flex";
+
+    placeholder.textContent =
+        "Получение изображения...";
+
+    image.style.display =
+        "none";
+
+    const imageUrl =
+        "/snapshot?t="
+        + Date.now();
+
+    const testImage =
+        new Image();
+
+    testImage.onload = function() {
+
+        image.src = imageUrl;
+
+        image.style.display =
+            "block";
+
+        placeholder.style.display =
+            "none";
+
+        button.disabled =
+            false;
+
+        button.textContent =
+            "Обновить кадр";
+
+        status.textContent =
+            "Кадр получен";
+
+    };
+
+    testImage.onerror = function() {
+
+        button.disabled =
+            false;
+
+        button.textContent =
+            "Обновить кадр";
+
+        placeholder.style.display =
+            "flex";
+
+        placeholder.textContent =
+            "Не удалось получить кадр";
+
+        status.textContent =
+            "Ошибка получения изображения";
+
+    };
+
+    testImage.src =
+        imageUrl;
+}
+
+</script>
+"""
+
+                else:
+
+                    snapshot_block = ""
+
                 html = f"""<!DOCTYPE html>
 <html lang="ru">
 
@@ -972,6 +1844,8 @@ h1 {
 <body>
 
 <div class="container">
+
+    {snapshot_block}
 
     <div class="header">
 
@@ -1001,17 +1875,22 @@ h1 {
             # ----------------------------------------------------
 
             @staticmethod
-            def format_size(size):
+            def format_size(
+                size
+            ):
 
                 if size < 1024:
+
                     return f"{size} B"
 
                 if size < 1024 * 1024:
+
                     return (
                         f"{size / 1024:.1f} KB"
                     )
 
                 if size < 1024 * 1024 * 1024:
+
                     return (
                         f"{size / (1024 * 1024):.1f} MB"
                     )
@@ -1021,17 +1900,36 @@ h1 {
                 )
 
             @staticmethod
-            def html_escape(value):
+            def html_escape(
+                value
+            ):
 
-                value = str(value)
+                value = str(
+                    value
+                )
 
                 return (
                     value
-                    .replace("&", "&amp;")
-                    .replace("<", "&lt;")
-                    .replace(">", "&gt;")
-                    .replace('"', "&quot;")
-                    .replace("'", "&#39;")
+                    .replace(
+                        "&",
+                        "&amp;"
+                    )
+                    .replace(
+                        "<",
+                        "&lt;"
+                    )
+                    .replace(
+                        ">",
+                        "&gt;"
+                    )
+                    .replace(
+                        '"',
+                        "&quot;"
+                    )
+                    .replace(
+                        "'",
+                        "&#39;"
+                    )
                 )
 
         try:
@@ -1072,7 +1970,9 @@ h1 {
     # SERVER LOOP
     # ============================================================
 
-    def _run(self):
+    def _run(
+        self
+    ):
 
         try:
 
@@ -1082,7 +1982,8 @@ h1 {
 
         except Exception as e:
 
-            if self.running:
+            if self.server is not None:
+
                 logger.error(
                     "Video web server error: %s",
                     e
@@ -1092,9 +1993,12 @@ h1 {
     # STOP
     # ============================================================
 
-    def stop(self):
+    def stop(
+        self
+    ):
 
         if self.server is None:
+
             return
 
         logger.info(
@@ -1106,6 +2010,7 @@ h1 {
             self.server.shutdown()
 
         except Exception:
+
             pass
 
         try:
@@ -1113,6 +2018,7 @@ h1 {
             self.server.server_close()
 
         except Exception:
+
             pass
 
         self.server = None

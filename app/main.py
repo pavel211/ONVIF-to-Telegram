@@ -247,10 +247,18 @@ video_retention = VideoRetention(
 
 video_web = VideoWebServer(
     video_dir=VIDEO_DIR,
-    host="0.0.0.0",
-    port=8080
-)
 
+    host="0.0.0.0",
+    port=8080,
+
+    camera_host=CAMERA_HOST,
+    camera_rtsp_port=CAMERA_RTSP_PORT,
+    camera_rtsp_path=CAMERA_RTSP_PATH,
+    camera_user=CAMERA_USER,
+    camera_password=CAMERA_PASSWORD,
+
+    snapshot_timeout=10
+)
 
 # ============================================================
 # RTSP
