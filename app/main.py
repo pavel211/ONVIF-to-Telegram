@@ -85,6 +85,8 @@ MAX_VIDEO_SECONDS = int(
     )
 )
 
+FFMPEG_MAX_RUNTIME = MAX_VIDEO_SECONDS + 10
+
 VIDEO_DIR = os.getenv(
     "VIDEO_DIR",
     "/video"
@@ -333,6 +335,10 @@ def start_recording():
         )
 
         command = [
+            "timeout",
+            "-k", "2",
+            str(FFMPEG_MAX_RUNTIME),
+
             "ffmpeg",
 
             "-hide_banner",
@@ -1392,6 +1398,11 @@ def main():
     log.info(
         "Maximum video: %d seconds",
         MAX_VIDEO_SECONDS
+    )
+
+    log.info(
+        "FFmpeg maximum runtime: %d seconds",
+        FFMPEG_MAX_RUNTIME
     )
 
     log.info(

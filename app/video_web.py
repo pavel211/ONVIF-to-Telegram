@@ -155,6 +155,11 @@ class VideoWebServer:
             # ----------------------------------------------------
 
             command = [
+
+                "timeout",
+                "-k", "2",
+                "10",
+
                 "ffmpeg",
 
                 "-hide_banner",
