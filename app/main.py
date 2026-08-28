@@ -17,6 +17,7 @@ from telegram_queue import TelegramQueue
 from video_retention import VideoRetention
 from video_web import VideoWebServer
 
+
 # ============================================================
 # CONFIG
 # ============================================================
@@ -110,7 +111,11 @@ VIDEO_RETENTION_INTERVAL = int(
     )
 )
 
+
+# ============================================================
 # FFmpeg settings
+# ============================================================
+
 VIDEO_FPS = int(
     os.getenv(
         "VIDEO_FPS",
@@ -128,7 +133,11 @@ VIDEO_CRF = os.getenv(
     "23"
 )
 
-# ONVIF PullMessages timeout
+
+# ============================================================
+# ONVIF settings
+# ============================================================
+
 ONVIF_PULL_TIMEOUT = int(
     os.getenv(
         "ONVIF_PULL_TIMEOUT",
@@ -136,7 +145,7 @@ ONVIF_PULL_TIMEOUT = int(
     )
 )
 
-# How often to reconnect after ONVIF error
+# Интервал между попытками переподключения
 ONVIF_RECONNECT_DELAY = int(
     os.getenv(
         "ONVIF_RECONNECT_DELAY",
@@ -144,8 +153,23 @@ ONVIF_RECONNECT_DELAY = int(
     )
 )
 
+# Максимальное время непрерывной недоступности ONVIF.
+#
+# Если камера не отвечает по ONVIF дольше этого времени,
+# main.py завершается с кодом 1.
+#
+# Docker после этого перезапускает контейнер.
+ONVIF_MAX_DISCONNECT_TIME = int(
+    os.getenv(
+        "ONVIF_MAX_DISCONNECT_TIME",
+        "60"
+    )
+)
 
+
+# ============================================================
 # TELEGRAM QUEUE settings
+# ============================================================
 
 TELEGRAM_QUEUE_DIR = os.getenv(
     "TELEGRAM_QUEUE_DIR",
@@ -165,6 +189,7 @@ TELEGRAM_QUEUE_INTERVAL = int(
         "5"
     )
 )
+
 
 # ============================================================
 # LOGGING
@@ -196,6 +221,9 @@ current_video = None
 
 recording_thread = None
 
+
+# ============================================================
+# SERVICES
 # ============================================================
 
 telegram_queue = TelegramQueue(
@@ -207,6 +235,7 @@ telegram_queue = TelegramQueue(
     check_interval=TELEGRAM_QUEUE_INTERVAL
 )
 
+
 video_retention = VideoRetention(
     video_dir=VIDEO_DIR,
     queue_dir=TELEGRAM_QUEUE_DIR,
@@ -215,11 +244,13 @@ video_retention = VideoRetention(
     check_interval=VIDEO_RETENTION_INTERVAL
 )
 
+
 video_web = VideoWebServer(
     video_dir=VIDEO_DIR,
     host="0.0.0.0",
     port=8080
 )
+
 
 # ============================================================
 # RTSP
@@ -305,13 +336,11 @@ def start_recording():
             "-i",
             rtsp_url,
 
-            # Video - DON'T re-encode
+            # Video
             "-map", "0:v:0",
             "-c:v", "copy",
 
             # Audio
-            # Camera sends PCM μ-law.
-            # MP4 requires a compatible codec.
             "-map", "0:a?",
             "-c:a", "aac",
             "-b:a", "64k",
@@ -336,15 +365,10 @@ def start_recording():
 
             process = subprocess.Popen(
                 command,
-
                 stdin=subprocess.PIPE,
-
                 stdout=subprocess.DEVNULL,
-
                 stderr=subprocess.PIPE,
-
                 text=True,
-
                 bufsize=1
             )
 
@@ -488,8 +512,13 @@ def monitor_ffmpeg(
         size / 1024 / 1024
     )
 
-    # Send to TG
-    telegram_queue.add(filename)
+    # --------------------------------------------------------
+    # Add video to Telegram queue
+    # --------------------------------------------------------
+
+    telegram_queue.add(
+        filename
+    )
 
 
 def stop_recording():
@@ -513,10 +542,7 @@ def stop_recording():
     )
 
     # --------------------------------------------------------
-    # First try graceful FFmpeg shutdown.
-    #
-    # Sending "q" is the correct way to tell FFmpeg
-    # to finish the current output file.
+    # Graceful FFmpeg shutdown
     # --------------------------------------------------------
 
     try:
@@ -560,7 +586,7 @@ def stop_recording():
         )
 
     # --------------------------------------------------------
-    # Second attempt
+    # Terminate
     # --------------------------------------------------------
 
     try:
@@ -591,7 +617,7 @@ def stop_recording():
         )
 
     # --------------------------------------------------------
-    # Last resort
+    # Kill
     # --------------------------------------------------------
 
     try:
@@ -610,6 +636,7 @@ def stop_recording():
             "Cannot kill ffmpeg: %s",
             exc
         )
+
 
 # ============================================================
 # MOTION
@@ -654,12 +681,14 @@ def handle_motion(
             "Motion stopped"
         )
 
-        # Do not stop immediately.
-        # Keep recording for POST_MOTION_SECONDS.
         if last_motion_time is None:
 
             last_motion_time = now
 
+
+# ============================================================
+# RECORDING WATCHDOG
+# ============================================================
 
 def recording_watchdog():
 
@@ -676,11 +705,13 @@ def recording_watchdog():
             if process is None:
 
                 time.sleep(1)
+
                 continue
 
             if process.poll() is not None:
 
                 time.sleep(1)
+
                 continue
 
             # ------------------------------------------------
@@ -746,7 +777,7 @@ def recording_watchdog():
 
 
 # ============================================================
-# ONVIF
+# ONVIF EVENT PARSER
 # ============================================================
 
 def extract_motion_from_event(
@@ -775,16 +806,8 @@ def extract_motion_from_event(
 
             return None
 
-        # Look for:
-        #
-        # <tt:SimpleItem
-        #     Name="IsMotion"
-        #     Value="true"/>
-        #
-
         for node in element.iter():
 
-            # Namespace independent
             if not node.tag.endswith(
                 "SimpleItem"
             ):
@@ -827,6 +850,10 @@ def extract_motion_from_event(
     return None
 
 
+# ============================================================
+# ONVIF
+# ============================================================
+
 def onvif_monitor():
 
     log.info(
@@ -835,10 +862,20 @@ def onvif_monitor():
         CAMERA_ONVIF_PORT
     )
 
+    # --------------------------------------------------------
+    # Время начала непрерывной потери ONVIF
+    #
+    # None = соединение работает
+    # число = timestamp начала проблемы
+    # --------------------------------------------------------
+
+    disconnect_start_time = None
+
     while running:
 
         camera = None
         pullpoint = None
+        events = None
 
         try:
 
@@ -870,7 +907,7 @@ def onvif_monitor():
             )
 
             # ------------------------------------------------
-            # Properties
+            # Event properties
             # ------------------------------------------------
 
             try:
@@ -947,6 +984,26 @@ def onvif_monitor():
             )
 
             # ------------------------------------------------
+            # Успешно восстановили ONVIF
+            #
+            # Сбрасываем таймер потери связи.
+            # ------------------------------------------------
+
+            if disconnect_start_time is not None:
+
+                disconnected_for = (
+                    time.monotonic()
+                    - disconnect_start_time
+                )
+
+                log.info(
+                    "ONVIF connection restored after %.1f seconds",
+                    disconnected_for
+                )
+
+                disconnect_start_time = None
+
+            # ------------------------------------------------
             # Event loop
             # ------------------------------------------------
 
@@ -959,10 +1016,34 @@ def onvif_monitor():
                             {
                                 "Timeout":
                                     f"PT{ONVIF_PULL_TIMEOUT}S",
-                                "MessageLimit": 10
+
+                                "MessageLimit":
+                                    10
                             }
                         )
                     )
+
+                    # ------------------------------------------------
+                    # Если PullMessages успешно отработал,
+                    # считаем ONVIF доступным.
+                    #
+                    # Это важно, например, если камера
+                    # восстановилась после кратковременного сбоя.
+                    # ------------------------------------------------
+
+                    if disconnect_start_time is not None:
+
+                        disconnected_for = (
+                            time.monotonic()
+                            - disconnect_start_time
+                        )
+
+                        log.info(
+                            "ONVIF connection restored after %.1f seconds",
+                            disconnected_for
+                        )
+
+                        disconnect_start_time = None
 
                     notifications = getattr(
                         response,
@@ -971,7 +1052,13 @@ def onvif_monitor():
                     )
 
                     if not notifications:
+
+                        # Не убираем эту задержку.
+                        #
+                        # Она существенно снижает нагрузку
+                        # CPU, что уже было проверено.
                         time.sleep(0.5)
+
                         continue
 
                     if not isinstance(
@@ -1014,6 +1101,12 @@ def onvif_monitor():
 
                 except Exception as exc:
 
+                    # ------------------------------------------------
+                    # PullMessages потерял соединение.
+                    # Выходим из внутреннего цикла и переходим
+                    # к переподключению.
+                    # ------------------------------------------------
+
                     log.error(
                         "ONVIF PullMessages error: %s",
                         exc
@@ -1030,19 +1123,104 @@ def onvif_monitor():
 
         finally:
 
+            # ------------------------------------------------
+            # Обязательно уничтожаем ссылки на старые
+            # ONVIF-объекты перед следующим подключением.
+            # ------------------------------------------------
+
             pullpoint = None
+            events = None
             camera = None
 
-        if running:
+        if not running:
 
-            log.info(
-                "ONVIF reconnect in %d seconds...",
-                ONVIF_RECONNECT_DELAY
+            break
+
+        # ====================================================
+        # ONVIF CONNECTION LOST
+        # ====================================================
+
+        now = time.monotonic()
+
+        if disconnect_start_time is None:
+
+            disconnect_start_time = now
+
+            log.error(
+                "ONVIF connection lost"
             )
 
-            time.sleep(
-                ONVIF_RECONNECT_DELAY
+            log.error(
+                "Starting disconnect timer: %d seconds",
+                ONVIF_MAX_DISCONNECT_TIME
             )
+
+        else:
+
+            disconnected_for = (
+                now
+                - disconnect_start_time
+            )
+
+            log.error(
+                "ONVIF unavailable for %.1f seconds",
+                disconnected_for
+            )
+
+        # ----------------------------------------------------
+        # Проверяем, сколько времени камера недоступна.
+        # ----------------------------------------------------
+
+        disconnected_for = (
+            now
+            - disconnect_start_time
+        )
+
+        if disconnected_for >= ONVIF_MAX_DISCONNECT_TIME:
+
+            log.critical(
+                "ONVIF unavailable for %d seconds",
+                ONVIF_MAX_DISCONNECT_TIME
+            )
+
+            log.critical(
+                "Terminating application. "
+                "Docker should restart the container."
+            )
+
+            # ------------------------------------------------
+            # Перед завершением пытаемся корректно завершить
+            # текущую запись.
+            # ------------------------------------------------
+
+            stop_recording()
+
+            # ------------------------------------------------
+            # ВАЖНО:
+            #
+            # Здесь не вызываем shutdown(), потому что shutdown()
+            # останавливает все сервисы, включая TelegramQueue.
+            #
+            # Но перед выходом нам желательно дать потокам
+            # немного времени завершиться.
+            # ------------------------------------------------
+
+            time.sleep(1)
+
+            sys.exit(1)
+
+        # ----------------------------------------------------
+        # Пока лимит не достигнут — пробуем подключиться снова.
+        # ----------------------------------------------------
+
+        log.info(
+            "ONVIF reconnect in %d seconds...",
+            ONVIF_RECONNECT_DELAY
+        )
+
+        time.sleep(
+            ONVIF_RECONNECT_DELAY
+        )
 
 
 # ============================================================
@@ -1068,11 +1246,38 @@ def shutdown(
 
     stop_recording()
 
-    telegram_queue.stop()
+    try:
 
-    video_retention.stop()
+        telegram_queue.stop()
 
-    video_web.stop()
+    except Exception as exc:
+
+        log.warning(
+            "Telegram queue stop error: %s",
+            exc
+        )
+
+    try:
+
+        video_retention.stop()
+
+    except Exception as exc:
+
+        log.warning(
+            "Video retention stop error: %s",
+            exc
+        )
+
+    try:
+
+        video_web.stop()
+
+    except Exception as exc:
+
+        log.warning(
+            "Video web stop error: %s",
+            exc
+        )
 
 
 # ============================================================
@@ -1118,139 +1323,6 @@ def validate_config():
 
     return True
 
-# ============================================================
-# Clear
-# ============================================================
-
-def cleanup_old_videos():
-
-    if VIDEO_RETENTION_DAYS <= 0:
-
-        log.info(
-            "Video cleanup disabled"
-        )
-
-        return
-
-    if not os.path.isdir(VIDEO_DIR):
-
-        return
-
-    now = time.time()
-
-    max_age = (
-        VIDEO_RETENTION_DAYS
-        * 24
-        * 60
-        * 60
-    )
-
-    deleted = 0
-
-    try:
-
-        for filename in os.listdir(VIDEO_DIR):
-
-            # Удаляем только наши видео
-            if not filename.startswith(
-                "motion_"
-            ):
-
-                continue
-
-            if not filename.endswith(
-                ".mp4"
-            ):
-
-                continue
-
-            path = os.path.join(
-                VIDEO_DIR,
-                filename
-            )
-
-            if not os.path.isfile(path):
-
-                continue
-
-            try:
-
-                age = (
-                    now
-                    - os.path.getmtime(path)
-                )
-
-                if age > max_age:
-
-                    size = os.path.getsize(
-                        path
-                    )
-
-                    os.remove(
-                        path
-                    )
-
-                    deleted += 1
-
-                    log.info(
-                        "Deleted old video: %s "
-                        "(%.2f MB, %.1f days old)",
-                        filename,
-                        size / 1024 / 1024,
-                        age / 86400
-                    )
-
-            except Exception as exc:
-
-                log.warning(
-                    "Cannot delete %s: %s",
-                    path,
-                    exc
-                )
-
-    except Exception as exc:
-
-        log.error(
-            "Video cleanup error: %s",
-            exc
-        )
-
-        return
-
-    if deleted:
-
-        log.info(
-            "Video cleanup completed: "
-            "%d old file(s) deleted",
-            deleted
-        )
-
-    else:
-
-        log.debug(
-            "Video cleanup completed: "
-            "no old files"
-        )
-
-def cleanup_worker():
-
-    # Сразу чистим при запуске
-    cleanup_old_videos()
-
-    # Затем раз в час
-    while running:
-
-        for _ in range(3600):
-
-            if not running:
-
-                return
-
-            time.sleep(1)
-
-        if running:
-
-            cleanup_old_videos()
 
 # ============================================================
 # MAIN
@@ -1320,8 +1392,32 @@ def main():
     )
 
     log.info(
+        "Video retention: %d days",
+        VIDEO_RETENTION_DAYS
+    )
+
+    log.info(
+        "Video retention size limit: %.2f GB",
+        VIDEO_RETENTION_SIZE_GB
+    )
+
+    log.info(
+        "ONVIF reconnect delay: %d seconds",
+        ONVIF_RECONNECT_DELAY
+    )
+
+    log.info(
+        "ONVIF maximum disconnect time: %d seconds",
+        ONVIF_MAX_DISCONNECT_TIME
+    )
+
+    log.info(
         "========================================"
     )
+
+    # --------------------------------------------------------
+    # Validate
+    # --------------------------------------------------------
 
     if not validate_config():
 
@@ -1331,14 +1427,6 @@ def main():
         VIDEO_DIR,
         exist_ok=True
     )
-
-
-    cleanup_thread = threading.Thread(
-        target=cleanup_worker,
-        daemon=True
-    )
-
-    cleanup_thread.start()
 
     # --------------------------------------------------------
     # Signals
@@ -1355,7 +1443,7 @@ def main():
     )
 
     # --------------------------------------------------------
-    # Watchdog
+    # Recording watchdog
     # --------------------------------------------------------
 
     watchdog = threading.Thread(
@@ -1366,15 +1454,22 @@ def main():
     watchdog.start()
 
     # --------------------------------------------------------
-    # Start services
+    # Start Telegram queue
     # --------------------------------------------------------
 
     telegram_queue.start()
 
+    # --------------------------------------------------------
+    # Start video retention
+    # --------------------------------------------------------
+
     video_retention.start()
 
-    video_web.start()
+    # --------------------------------------------------------
+    # Start web interface
+    # --------------------------------------------------------
 
+    video_web.start()
 
     # --------------------------------------------------------
     # ONVIF
@@ -1386,9 +1481,43 @@ def main():
 
     except KeyboardInterrupt:
 
-        pass
+        log.info(
+            "Keyboard interrupt received"
+        )
+
+    except SystemExit:
+
+        # ----------------------------------------------------
+        # Это ожидаемый путь при длительной потере ONVIF.
+        #
+        # Важно:
+        # не превращаем sys.exit(1) в обычное завершение.
+        # Код 1 должен дойти до Docker.
+        # ----------------------------------------------------
+
+        log.critical(
+            "Camera monitor terminating"
+        )
+
+        raise
+
+    except Exception as exc:
+
+        log.critical(
+            "Fatal application error: %s",
+            exc
+        )
+
+        raise
 
     finally:
+
+        # ----------------------------------------------------
+        # При обычном SIGTERM/SIGINT здесь будет shutdown().
+        #
+        # При sys.exit(1) shutdown() также вызывается,
+        # но код завершения сохраняется равным 1.
+        # ----------------------------------------------------
 
         shutdown()
 
@@ -1396,6 +1525,10 @@ def main():
         "Camera monitor stopped"
     )
 
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
 
