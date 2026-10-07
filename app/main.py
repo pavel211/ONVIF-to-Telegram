@@ -24,7 +24,7 @@ from video_web import VideoWebServer
 
 CAMERA_HOST = os.getenv(
     "CAMERA_HOST",
-    "10.124.180.25"
+    ""
 )
 
 CAMERA_RTSP_PORT = int(
@@ -664,6 +664,85 @@ def handle_motion(
 
     now = time.monotonic()
 
+    with ffmpeg_lock:
+
+        process = ffmpeg_process
+
+        if process is not None:
+
+            pid = process.pid
+
+            running_ffmpeg = (
+                process.poll() is None
+            )
+
+        else:
+
+            pid = None
+            running_ffmpeg = False
+
+    # --------------------------------------------------------
+    # MOTION ON
+    # --------------------------------------------------------
+
+    if motion:
+
+        last_motion_time = now
+
+        log.info(
+            "Motion detected: "
+            "ffmpeg_pid=%s, recording=%s",
+            pid,
+            running_ffmpeg
+        )
+
+        if not running_ffmpeg:
+
+            log.info(
+                "No active recording, starting ffmpeg"
+            )
+
+            start_recording()
+
+        else:
+
+            log.info(
+                "Recording already active, "
+                "PID=%s, extending recording",
+                pid
+            )
+
+    # --------------------------------------------------------
+    # MOTION OFF
+    # --------------------------------------------------------
+
+    else:
+
+        log.info(
+            "Motion stopped: "
+            "ffmpeg_pid=%s, recording=%s",
+            pid,
+            running_ffmpeg
+        )
+
+        if last_motion_time is None:
+
+            last_motion_time = now
+
+            log.info(
+                "Post-motion timer started"
+            )
+
+#################
+
+def handle_motion111(
+    motion
+):
+
+    global last_motion_time
+
+    now = time.monotonic()
+
     if motion:
 
         last_motion_time = now
@@ -1067,11 +1146,8 @@ def onvif_monitor():
 
                     if not notifications:
 
-                        # Не убираем эту задержку.
-                        #
-                        # Она существенно снижает нагрузку
-                        # CPU, что уже было проверено.
-                        time.sleep(0.5)
+                        # Задержка, снижающая нагрузку на CPU
+                        time.sleep(1)
 
                         continue
 

@@ -1770,7 +1770,7 @@ function updateSnapshot() {
         "none";
 
     const imageUrl =
-        "/snapshot?t="
+        "snapshot?t="
         + Date.now();
 
     const testImage =
