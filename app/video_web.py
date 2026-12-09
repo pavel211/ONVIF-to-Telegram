@@ -1,4 +1,5 @@
 import os
+import signal
 import mimetypes
 import logging
 import threading
@@ -117,6 +118,73 @@ class VideoWebServer:
     # ============================================================
 
     def create_snapshot(self):
+        if not self.camera_host:
+            logger.error("Cannot create snapshot: camera_host is not configured")
+            return None
+
+        rtsp_url = self.build_rtsp_url()
+        # Таймаут на уровне сокета ffmpeg (в микросекундах) делаем чуть меньше общего
+        rw_timeout_us = max(1, self.snapshot_timeout - 2) * 1_000_000
+
+        command = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-rtsp_transport", "tcp",
+            "-timeout", str(rw_timeout_us),  # В свежем ffmpeg (Alpine) используется -timeout ДО -i
+            "-i", rtsp_url,
+            "-map", "0:v:0",
+            "-frames:v", "1",
+            "-f", "image2pipe",
+            "-vcodec", "mjpeg",
+            "-q:v", "2",
+            "pipe:1"
+        ]
+
+        logger.info("Creating camera snapshot")
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True  # Создаем отдельную группу процессов
+            )
+            stdout_data, stderr_data = proc.communicate(timeout=self.snapshot_timeout)
+
+        except subprocess.TimeoutExpired:
+            logger.warning("Snapshot ffmpeg timeout after %d seconds", self.snapshot_timeout)
+            if proc:
+                # Гарантированно убиваем всю группу процессов ffmpeg
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            return None
+
+        except Exception as exc:
+            logger.error("Cannot start snapshot ffmpeg: %s", exc)
+            if proc:
+                proc.kill()
+                proc.wait()
+            return None
+
+        if proc.returncode != 0:
+            error_text = stderr_data.decode("utf-8", errors="replace").strip() if stderr_data else ""
+            logger.error("Snapshot ffmpeg failed, exit code=%s: %s", proc.returncode, error_text)
+            return None
+
+        if not stdout_data or len(stdout_data) < 100:
+            logger.error("Snapshot data is too small: %d bytes", len(stdout_data) if stdout_data else 0)
+            return None
+
+        logger.info("Camera snapshot created: %.1f KB", len(stdout_data) / 1024)
+        return stdout_data
+
+# ----------------------------------------------
+
+    def create_snapshot_OLD(self):
 
         if not self.camera_host:
 

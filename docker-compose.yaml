@@ -6,6 +6,8 @@ services:
 
     container_name: camera-monitor
 
+    init: true
+
     logging:
       driver: json-file
       options:
