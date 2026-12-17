@@ -65,14 +65,9 @@ MAX_VIDEO_SECONDS=300
 ONVIF_PULL_TIMEOUT=10
 
 # Пауза между попытками переподклюения к ONVIF
-ONVIF_RECONNECT_DELAY = 10
+ONVIF_RECONNECT_DELAY=10
 
 # Максимальное время недоступности камеры, после которого контейнер перезапустится
-ONVIF_MAX_DISCONNECT_TIME = 360
+ONVIF_MAX_DISCONNECT_TIME=360
 
-# Количество попыток отправки в Telegram
-TELEGRAM_RETRIES=3
-
-# Пауза между попытками
-TELEGRAM_RETRY_DELAY=10
 
